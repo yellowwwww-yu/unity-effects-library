@@ -1,0 +1,46 @@
+#pragma kernel CullGrass
+
+struct GrassBlade
+{
+    float3 position;
+    float  height;
+    float  width;
+    float  dir;
+    float  fade;
+    float  pad0;
+    float4 quaternion;
+};
+
+StructuredBuffer<GrassBlade> _InputBlades;
+AppendStructuredBuffer<uint> _VisibleIndices;
+
+int    _TotalBlades;
+float4 _FrustumPlanes[6];
+float3 _ViewPosition;
+float  _MaxDrawDistSq;
+
+bool IsInFrustum(float3 pos)
+{
+    for (int i = 0; i < 6; i++)
+    {
+        if (dot(_FrustumPlanes[i].xyz, pos) + _FrustumPlanes[i].w < 0.0)
+            return false;
+    }
+    return true;
+}
+
+[numthreads(64, 1, 1)]
+void CullGrass(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+    if (index >= (uint)_TotalBlades) return;
+
+    GrassBlade blade = _InputBlades[index];
+
+    float3 delta = blade.position - _ViewPosition;
+    if (dot(delta, delta) > _MaxDrawDistSq) return;
+
+    if (!IsInFrustum(blade.position)) return;
+
+    _VisibleIndices.Append(index);
+}
