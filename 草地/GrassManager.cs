@@ -1,26 +1,26 @@
 using UnityEngine;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using UnityEngine.Rendering;
 
 public class GrassManager : MonoBehaviour
 {
-    // ==================== 枚举 ====================
+    // ==================== 生成范围 ====================
     public enum GenerationArea { Rectangle, Polygon }
     public enum GroundSampleMode { Auto, Terrain, Raycast, None }
 
-    // ==================== 范围参数 ====================
     [Header("=== 生成范围 ===")]
     public GenerationArea areaMode = GenerationArea.Rectangle;
 
     // 矩形模式
     public Vector2 areaSize = new Vector2(20f, 20f);
 
-    // 多边形模式（自动读取子物体）
-    [Tooltip("自动从子物体读取多边形顶点。至少需要 3 个子物体。")]
+    // 多边形模式（自动读取子物体作为顶点）
+    [Tooltip("自动读取子物体作为多边形顶点。需要至少 3 个顶点。")]
     public bool autoRefreshPolygon = true;
 
     // ==================== 形态 ====================
-    [Header("=== 草的形态 ===")]
+    [Header("=== 形态 ===")]
     public float grassHeight = 1.2f;
     public float grassWidth = 0.15f;
     public float randomHeightRange = 0.3f;
@@ -41,82 +41,101 @@ public class GrassManager : MonoBehaviour
     public float maxBendAngle = 0.6f;
     public float windNoiseScale = 0.15f;
 
-    // ==================== 交互 ====================
-    [Header("=== 交互 ===")]
+    // ==================== 踩踏 ====================
+    [Header("=== 踩踏 ===")]
     public Transform trampler;
     public float trampleRadius = 3f;
     [Range(0f, 1f)] public float trampleStrength = 0.7f;
 
-    // ==================== 地面 ====================
-    [Header("=== 地面 ===")]
+    // ==================== 地形 ====================
+    [Header("=== 地形 ===")]
     public bool snapToGround = true;
     public GroundSampleMode sampleMode = GroundSampleMode.Auto;
     public LayerMask groundLayer = ~0;
     public float groundHeightOffset = 0.02f;
 
     [Header("=== 阴影 ===")]
-    public bool castShadows = true;
+    public bool castShadows = false;
     public bool receiveShadows = true;
 
-    // ==================== 引用 ====================
-    [Header("=== 引用 ===")]
+    // ==================== 新增：区域层次感 ====================
+    [Header("=== 区域层次感 ===")]
+    [Range(0f, 2f)] public float regionNoiseScale = 0.08f;    // 越大 → 区域块越小越碎
+    [Range(0f, 1f)] public float regionHeightStrength = 0.6f; // 区域高度差异强度
+    [Range(0f, 1f)] public float regionColorStrength = 0.4f;  // 区域颜色差异强度
+
+    // ==================== 资源 ====================
+    [Header("=== 资源 ===")]
     public ComputeShader grassCompute;
     public Material grassMaterial;
 
-    // ==================== 私有数据 ====================
+    [Header("=== 渲染优化 ===")]
+    public float maxRenderDistance = 80f;
+    public ComputeShader cullComputeShader;
+    [Tooltip("截锥体计算的世界空间偏移。可用于调整裁剪参考点。")]
+    public Vector3 cullCenterOffset = Vector3.zero;
+
+    // ==================== 私有变量 ====================
     private ComputeBuffer bladesBuffer;
-    private ComputeBuffer argsBuffer;
+    private ComputeBuffer visibleIndicesBuffer;
+    private ComputeBuffer indirectArgsBuffer;
     private Mesh quadMesh;
-    private int kernelID;
+    private int bendKernelID;
+    private int cullKernelID;
     private int dispatchCount;
     private const int THREAD_GROUP_SIZE = 64;
     private int totalBlades;
+
+    private Plane[] frustumPlanes = new Plane[6];
+    private Vector4[] frustumPlaneVectors = new Vector4[6];
+    private Camera mainCamera;
 
     private Terrain cachedTerrain;
     private float cachedMinGroundY;
     private float cachedMaxGroundY;
 
-    // 多边形数据（local space XZ）
     private List<Vector2> polygonLocal = new List<Vector2>();
     private float polygonArea;
     private Vector2 polygonBoundsMin;
     private Vector2 polygonBoundsMax;
 
-    // ==================== 结构体（48 bytes） ====================
     [StructLayout(LayoutKind.Sequential)]
     struct GrassBlade
     {
-        public Vector3 position;    // 12
-        public float height;        // 4  → 16
-        public float width;         // 4  → 20
-        public float dir;           // 4  → 24
-        public float fade;          // 4  → 28
-        public float pad0;          // 4  → 32
-        public Vector4 quaternion;  // 16 → 48
+        public Vector3 position;
+        public float height;
+        public float width;
+        public float dir;
+        public float fade;
+        public float pad0;
+        public Vector4 quaternion;
     }
 
-    // ==================== 初始化 ====================
     void Start()
     {
-        if (grassCompute == null || grassMaterial == null)
+        if (grassCompute == null || grassMaterial == null || cullComputeShader == null)
         {
-            Debug.LogError("[GrassManager] 请拖入 ComputeShader 和 Material！");
+            Debug.LogError("[GrassManager] 缺少 ComputeShader、Material 或 裁剪 ComputeShader。");
             enabled = false;
             return;
         }
+
+        grassMaterial = new Material(grassMaterial);
+        mainCamera = Camera.main;
 
         int stride = Marshal.SizeOf(typeof(GrassBlade));
         if (stride != 48)
         {
-            Debug.LogError($"[GrassManager] 结构体大小 = {stride}（应为 48）");
+            Debug.LogError($"[GrassManager] 结构体大小 = {stride}，应为 48。");
             enabled = false;
             return;
         }
 
-        kernelID = grassCompute.FindKernel("BendGrass");
-        if (kernelID < 0)
+        bendKernelID = grassCompute.FindKernel("BendGrass");
+        cullKernelID = cullComputeShader.FindKernel("CullGrass");
+        if (bendKernelID < 0 || cullKernelID < 0)
         {
-            Debug.LogError("[GrassManager] 找不到 Kernel 'BendGrass'");
+            Debug.LogError("[GrassManager] 找不到对应 Kernel。");
             enabled = false;
             return;
         }
@@ -129,13 +148,11 @@ public class GrassManager : MonoBehaviour
                        : snapToGround ? GroundSampleMode.Raycast : GroundSampleMode.None;
         }
 
-        // ★ 读取多边形
         if (areaMode == GenerationArea.Polygon)
             RefreshPolygonFromChildren();
 
         quadMesh = CreateQuadMesh();
 
-        // 计算总草量
         float totalArea = (areaMode == GenerationArea.Polygon && polygonLocal.Count >= 3)
                           ? polygonArea : areaSize.x * areaSize.y;
         totalBlades = Mathf.FloorToInt(totalArea * densityPerSqMeter);
@@ -146,45 +163,71 @@ public class GrassManager : MonoBehaviour
         bladesBuffer = new ComputeBuffer(totalBlades, stride);
         bladesBuffer.SetData(blades);
 
-        grassCompute.SetBuffer(kernelID, "_BladesBuffer", bladesBuffer);
+        grassCompute.SetBuffer(bendKernelID, "_BladesBuffer", bladesBuffer);
         grassCompute.SetInt("_TotalBlades", totalBlades);
         grassCompute.SetFloat("_MaxBendAngle", maxBendAngle);
         grassCompute.SetFloat("_WindNoiseScale", windNoiseScale);
         grassCompute.SetFloat("_TrampleRadius", trampleRadius);
         grassCompute.SetFloat("_TrampleStrength", trampleStrength);
 
-        ApplyMaterialProperties();
+        cullComputeShader.SetInt("_TotalBlades", totalBlades);
+        cullComputeShader.SetFloat("_MaxDrawDistSq", maxRenderDistance * maxRenderDistance);
 
         uint[] args = new uint[5]
         {
-            quadMesh.GetIndexCount(0), (uint)totalBlades,
-            quadMesh.GetIndexStart(0), quadMesh.GetBaseVertex(0), 0
+            quadMesh.GetIndexCount(0),
+            0,
+            quadMesh.GetIndexStart(0),
+            quadMesh.GetBaseVertex(0),
+            0
         };
-        argsBuffer = new ComputeBuffer(1, args.Length * sizeof(uint), ComputeBufferType.IndirectArguments);
-        argsBuffer.SetData(args);
+        indirectArgsBuffer = new ComputeBuffer(1, args.Length * sizeof(uint), ComputeBufferType.IndirectArguments);
+        indirectArgsBuffer.SetData(args);
+
+        visibleIndicesBuffer = new ComputeBuffer(totalBlades, sizeof(uint), ComputeBufferType.Append);
+
+        ApplyMaterialProperties();
 
         dispatchCount = Mathf.CeilToInt((float)totalBlades / THREAD_GROUP_SIZE);
 
         string areaDesc = areaMode == GenerationArea.Polygon
-            ? $"多边形（{polygonLocal.Count} 顶点，面积={polygonArea:F2}）"
-            : $"矩形（{areaSize.x}x{areaSize.y}）";
-        Debug.Log($"[GrassManager] 初始化：{totalBlades} 根草，范围={areaDesc}");
+            ? $"多边形：{polygonLocal.Count} 个顶点，面积={polygonArea:F2}"
+            : $"矩形：{areaSize.x}x{areaSize.y}";
+        Debug.Log($"[GrassManager] 初始化完成：{totalBlades} 根草，范围={areaDesc}");
     }
 
     void Update()
     {
-        grassCompute.SetBuffer(kernelID, "_BladesBuffer", bladesBuffer);  // 确保 Shader 可读
-        grassMaterial.SetBuffer("_BladesBuffer", bladesBuffer);           // ★ Material 也绑定同一 buffer
-        if (bladesBuffer == null || kernelID < 0) return;
+        if (bladesBuffer == null || bendKernelID < 0 || cullKernelID < 0) return;
+        if (mainCamera == null) mainCamera = Camera.main;
+        if (mainCamera == null) return;
 
+        // 风力
         grassCompute.SetFloat("_Time", Time.time);
         grassCompute.SetVector("_WindParams",
             new Vector4(windDirection.x, windDirection.y, windSpeed, windStrength));
-
         grassCompute.SetVector("_TramplePos", trampler != null ? trampler.position : Vector3.zero);
         grassCompute.SetFloat("_TrampleActive", trampler != null ? 1f : 0f);
+        grassCompute.SetBuffer(bendKernelID, "_BladesBuffer", bladesBuffer);
+        grassCompute.SetInt("_TotalBlades", totalBlades);
+        grassCompute.Dispatch(bendKernelID, dispatchCount, 1, 1);
 
-        grassCompute.Dispatch(kernelID, dispatchCount, 1, 1);
+        // 裁剪
+        UpdateFrustumPlanes();
+        visibleIndicesBuffer.SetCounterValue(0);
+        cullComputeShader.SetBuffer(cullKernelID, "_InputBlades", bladesBuffer);
+        cullComputeShader.SetBuffer(cullKernelID, "_VisibleIndices", visibleIndicesBuffer);
+        for (int i = 0; i < 6; i++)
+            cullComputeShader.SetVector("_FrustumPlanes" + i, frustumPlaneVectors[i]);
+        cullComputeShader.SetInt("_TotalBlades", totalBlades);
+        cullComputeShader.SetFloat("_MaxDrawDistSq", maxRenderDistance * maxRenderDistance);
+        cullComputeShader.SetVector("_ViewPosition", mainCamera.transform.position + cullCenterOffset);
+        cullComputeShader.Dispatch(cullKernelID, dispatchCount, 1, 1);
+
+        ComputeBuffer.CopyCount(visibleIndicesBuffer, indirectArgsBuffer, 1 * sizeof(uint));
+
+        grassMaterial.SetBuffer("_BladesBuffer", bladesBuffer);
+        grassMaterial.SetBuffer("_VisibleIndices", visibleIndicesBuffer);
 
         float centerY = (cachedMinGroundY + cachedMaxGroundY) * 0.5f + grassHeight * 0.5f;
         float extentY = Mathf.Max((cachedMaxGroundY - cachedMinGroundY) * 0.5f + grassHeight, grassHeight);
@@ -196,19 +239,17 @@ public class GrassManager : MonoBehaviour
             transform.position + new Vector3(0, centerY, 0),
             new Vector3(extentXZ * 2f, extentY * 2f, extentXZ * 2f)
         );
-        
-        var shadowMode = castShadows
-            ? UnityEngine.Rendering.ShadowCastingMode.On
-            : UnityEngine.Rendering.ShadowCastingMode.Off;
+
         Graphics.DrawMeshInstancedIndirect(
-            quadMesh, 0, grassMaterial, renderBounds, argsBuffer,
-            0, null, shadowMode, receiveShadows);
+            quadMesh, 0, grassMaterial, renderBounds, indirectArgsBuffer,
+            0, null, ShadowCastingMode.Off, receiveShadows);
     }
 
     void OnDestroy()
     {
         bladesBuffer?.Release();
-        argsBuffer?.Release();
+        visibleIndicesBuffer?.Release();
+        indirectArgsBuffer?.Release();
         if (quadMesh != null) Destroy(quadMesh);
     }
 
@@ -216,13 +257,9 @@ public class GrassManager : MonoBehaviour
     void OnDrawGizmosSelected()
     {
         if (areaMode == GenerationArea.Polygon)
-        {
             DrawPolygonGizmo();
-        }
         else
-        {
             DrawRectangleGizmo();
-        }
     }
 
     void DrawRectangleGizmo()
@@ -237,25 +274,20 @@ public class GrassManager : MonoBehaviour
 
     void DrawPolygonGizmo()
     {
-        // 运行时用缓存数据，编辑器模式实时读取
         List<Vector2> verts = Application.isPlaying ? polygonLocal : GetChildLocalPositions();
 
         if (verts.Count < 3)
         {
-            // 退化为矩形
             Gizmos.color = Color.red;
             Gizmos.DrawWireCube(transform.position, new Vector3(areaSize.x, 0.5f, areaSize.y));
             return;
         }
 
-        float baseY = Application.isPlaying
-            ? cachedMinGroundY : transform.position.y;
+        float baseY = Application.isPlaying ? cachedMinGroundY : transform.position.y;
 
-        // 半透明填充
         Gizmos.color = new Color(0f, 1f, 0f, 0.15f);
         DrawPolygonFill(verts, baseY);
 
-        // 边框
         Gizmos.color = Color.green;
         for (int i = 0; i < verts.Count; i++)
         {
@@ -264,7 +296,6 @@ public class GrassManager : MonoBehaviour
             Gizmos.DrawLine(a, b);
         }
 
-        // 顶点小球
         Gizmos.color = Color.yellow;
         for (int i = 0; i < verts.Count; i++)
         {
@@ -276,8 +307,6 @@ public class GrassManager : MonoBehaviour
     void DrawPolygonFill(List<Vector2> verts, float y)
     {
         if (verts.Count < 3) return;
-
-        // 简单的三角形扇填充（仅适用于凸多边形）
         Vector3 v0 = transform.position + new Vector3(verts[0].x, y, verts[0].y);
         for (int i = 1; i < verts.Count - 1; i++)
         {
@@ -289,8 +318,7 @@ public class GrassManager : MonoBehaviour
         }
     }
 
-    // ==================== 公开方法 ====================
-    /// <summary>从子物体重新读取多边形顶点</summary>
+    // ==================== 多边形工具 ====================
     public void RefreshPolygonFromChildren()
     {
         polygonLocal = GetChildLocalPositions();
@@ -302,19 +330,17 @@ public class GrassManager : MonoBehaviour
         }
         else
         {
-            Debug.LogWarning($"[GrassManager] 子物体不足 3 个（当前 {polygonLocal.Count}），退回矩形模式");
+            Debug.LogWarning($"[GrassManager] 多边形顶点不足 3 个（当前 {polygonLocal.Count}），退回矩形模式");
             areaMode = GenerationArea.Rectangle;
         }
     }
 
-    /// <summary>运行时重新生成全部草</summary>
     public void Regenerate()
     {
         OnDestroy();
         Start();
     }
 
-    /// <summary>刷新地面高度</summary>
     public void RefreshGroundHeights()
     {
         if (bladesBuffer == null) return;
@@ -334,7 +360,7 @@ public class GrassManager : MonoBehaviour
         cachedMaxGroundY = maxY;
     }
 
-    // ==================== 核心生成 ====================
+    // ==================== 叶片生成（★ 区域层次感在此添加） ====================
     GrassBlade[] GenerateBlades(int count)
     {
         GrassBlade[] blades = new GrassBlade[count];
@@ -351,7 +377,6 @@ public class GrassManager : MonoBehaviour
 
             if (usePolygon)
             {
-                // ★ 在多边形内随机采样
                 do
                 {
                     xz = new Vector2(
@@ -363,14 +388,10 @@ public class GrassManager : MonoBehaviour
                 while (!IsPointInPolygon(xz, polygonLocal) && attempts < maxAttempts);
 
                 if (attempts >= maxAttempts)
-                {
-                    // 极端情况：回退到多边形质心
                     xz = GetPolygonCentroid(polygonLocal);
-                }
             }
             else
             {
-                // 矩形采样
                 xz = new Vector2(
                     Random.Range(-areaSize.x * 0.5f, areaSize.x * 0.5f),
                     Random.Range(-areaSize.y * 0.5f, areaSize.y * 0.5f)
@@ -384,14 +405,23 @@ public class GrassManager : MonoBehaviour
             if (groundY < minY) minY = groundY;
             if (groundY > maxY) maxY = groundY;
 
+            // ★ 区域噪声 (Perlin) → 用于高度和颜色偏移
+            float regionNoise = Mathf.PerlinNoise(
+                worldPos.x * regionNoiseScale + 0.5f,
+                worldPos.z * regionNoiseScale + 0.5f
+            ) * 2f - 1f;  // 映射到 [-1, 1]
+
+            float regHeightOffset = regionNoise * regionHeightStrength * randomHeightRange * 2f;
+            float regColorShift = regionNoise * regionColorStrength;
+
             blades[i] = new GrassBlade
             {
                 position = worldPos,
-                height = Random.Range(-randomHeightRange, randomHeightRange),
+                height = Random.Range(-randomHeightRange, randomHeightRange) + regHeightOffset,
                 width = Random.Range(-randomWidthRange, randomWidthRange),
                 dir = Random.Range(0f, 360f),
                 fade = Random.Range(0.75f, 1f),
-                pad0 = 0f,
+                pad0 = regColorShift,                       // ★ 用于 shader 区域颜色偏移
                 quaternion = new Vector4(0, 0, 0, 1)
             };
         }
@@ -400,7 +430,6 @@ public class GrassManager : MonoBehaviour
         return blades;
     }
 
-    // ==================== 多边形工具 ====================
     List<Vector2> GetChildLocalPositions()
     {
         List<Vector2> result = new List<Vector2>();
@@ -424,7 +453,6 @@ public class GrassManager : MonoBehaviour
         }
     }
 
-    /// <summary>计算多边形面积（Shoelace 公式）</summary>
     float ComputePolygonArea(List<Vector2> verts)
     {
         float area = 0f;
@@ -438,14 +466,12 @@ public class GrassManager : MonoBehaviour
         return Mathf.Abs(area) * 0.5f;
     }
 
-    /// <summary>射线法判断点是否在多边形内（Even-Odd Rule）</summary>
     bool IsPointInPolygon(Vector2 point, List<Vector2> verts)
     {
         int n = verts.Count;
         bool inside = false;
         for (int i = 0, j = n - 1; i < n; j = i++)
         {
-            // 检查射线是否穿过边
             if ((verts[i].y > point.y) != (verts[j].y > point.y))
             {
                 float intersectX = verts[j].x + (point.y - verts[j].y)
@@ -464,7 +490,6 @@ public class GrassManager : MonoBehaviour
         return sum / verts.Count;
     }
 
-    // ==================== 地面高度 ====================
     float SampleGroundHeight(Vector3 worldPos)
     {
         if (!snapToGround || sampleMode == GroundSampleMode.None)
@@ -491,7 +516,6 @@ public class GrassManager : MonoBehaviour
         return worldPos.y;
     }
 
-    // ==================== Material ====================
     void ApplyMaterialProperties()
     {
         grassMaterial.SetColor("_BaseColor", grassBaseColor);
@@ -499,10 +523,8 @@ public class GrassManager : MonoBehaviour
         grassMaterial.SetFloat("_ColorRandomness", colorRandomness);
         grassMaterial.SetFloat("_GrassHeight", grassHeight);
         grassMaterial.SetFloat("_GrassWidth", grassWidth);
-        grassMaterial.SetBuffer("_BladesBuffer", bladesBuffer);
     }
 
-    // ==================== Mesh ====================
     Mesh CreateQuadMesh()
     {
         Mesh mesh = new Mesh { name = "GrassQuad" };
@@ -528,9 +550,21 @@ public class GrassManager : MonoBehaviour
         return mesh;
     }
 
-    // ========== 追加到 class 末尾（括号之前）==========
+    void UpdateFrustumPlanes()
+    {
+        GeometryUtility.CalculateFrustumPlanes(mainCamera, frustumPlanes);
+        for (int i = 0; i < 6; i++)
+        {
+            frustumPlaneVectors[i] = new Vector4(
+                frustumPlanes[i].normal.x,
+                frustumPlanes[i].normal.y,
+                frustumPlanes[i].normal.z,
+                frustumPlanes[i].distance
+            );
+        }
+    }
 
-    [Header("=== 编辑器辅助 ===")]
+    [Header("=== 编辑辅助线 ===")]
     public bool showHelperLines = true;
     public enum HelperLineMode { Border, Filled, Grid }
     public HelperLineMode helperMode = HelperLineMode.Filled;

@@ -19,10 +19,11 @@ float  _WindNoiseScale;
 float  _TrampleRadius;
 float  _TrampleStrength;
 float  _MaxBendAngle;
-float4 _WindParams;
+float4 _WindParams;        // xy = direction, z = speed, w = strength
 float4 _TramplePos;
 float  _TrampleActive;
 
+// ==================== 基础噪声 ====================
 float hash(float2 p)
 {
     return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
@@ -56,11 +57,12 @@ float fbm(float2 p)
     return val;
 }
 
+// ==================== 四元数运算 ====================
 float4 quatFromVectors(float3 v1, float3 v2)
 {
     v1 = normalize(v1);
     v2 = normalize(v2);
-    float3 halfVec = normalize(v1 + v2);   // ★ 已修复：改用 halfVec 避免关键字冲突
+    float3 halfVec = normalize(v1 + v2);
     float4 q;
     q.w = dot(halfVec, v2);
     q.xyz = cross(halfVec, v2);
@@ -77,6 +79,7 @@ float4 quatMultiply(float4 q1, float4 q2)
     );
 }
 
+// ==================== 主内核：不规则风浪 ====================
 [numthreads(64, 1, 1)]
 void BendGrass(uint3 id : SV_DispatchThreadID)
 {
@@ -86,21 +89,63 @@ void BendGrass(uint3 id : SV_DispatchThreadID)
     GrassBlade blade = _BladesBuffer[index];
 
     float2 windDir = normalize(_WindParams.xy);
-    float windSpeed = _WindParams.z;
-    float windStrength = _WindParams.w;
+    float  windSpeed = _WindParams.z;
+    float  windStrength = _WindParams.w;
+    float2 crossDir = float2(-windDir.y, windDir.x);   // 垂直风向
 
-    float2 noiseInput = blade.position.xz * _WindNoiseScale + windDir * _Time * windSpeed;
-    float noiseVal = fbm(noiseInput) * 2.0 - 1.0;
+    // --- ① 主导：多层噪声在不同方向漂移（打破规律） ---
+    float2 posXZ = blade.position.xz * _WindNoiseScale;
 
-    float bendAngle = noiseVal * windStrength * _MaxBendAngle;
+    // 沿风向采样（低频大范围起伏）
+    float noise1 = fbm(posXZ * 1.0 + windDir * _Time * windSpeed * 0.4) * 2.0 - 1.0;
+    // 垂直风向采样（左右不规则摆动）
+    float noise2 = fbm(posXZ * 1.7 + crossDir * _Time * windSpeed * 0.6) * 2.0 - 1.0;
+    // 对角方向高频细节抖动
+    float2 diagDir = normalize(windDir + crossDir);
+    float noise3 = fbm(posXZ * 2.5 + diagDir * _Time * windSpeed * 0.9) * 2.0 - 1.0;
 
-    float3 bendTarget = float3(windDir.x * bendAngle, 1.0, windDir.y * bendAngle);
+    float noiseBlend = noise1 * 0.50 + noise2 * 0.30 + noise3 * 0.20;
+
+    // --- ② 微弱行进波（只提供一点点方向感） ---
+    float waveAlign = dot(blade.position.xz, windDir);
+    float subtleWave = sin(waveAlign * 0.25 + _Time * windSpeed * 1.5) * 0.25
+                     + sin(waveAlign * 0.6  + _Time * windSpeed * 2.0 + 2.1) * 0.15;
+
+    // --- ③ 每根草独有的随机相位 ---
+    float perBladeNoise = fbm(float2(blade.dir * 0.02, blade.height * 3.0 + blade.fade * 5.0)) * 2.0 - 1.0;
+    float localHash = hash(blade.position.xz * 137.0) * 2.0 - 1.0;
+
+    // --- ④ 阵风（低频不规则，而非正弦） ---
+    float gustNoise = fbm(float2(_Time * 0.35, _Time * 0.22) + blade.position.xz * 0.04);
+    float gust = gustNoise * 2.0 - 1.0;
+
+    // --- ⑤ 最终混合 ---
+    float bendFactor = noiseBlend      * 0.50
+                     + subtleWave      * 0.18
+                     + perBladeNoise   * 0.12
+                     + localHash       * 0.08
+                     + gust            * 0.12;
+
+    // 沿风向的弯曲角度
+    float bendAngle = bendFactor * windStrength * _MaxBendAngle;
+
+    // 垂直风向的微摆角度（基于 noise2）
+    float crossWind = noise2 * windStrength * _MaxBendAngle * 0.35;
+
+    // 组合弯曲方向
+    float3 bendTarget = float3(
+        windDir.x * bendAngle + crossDir.x * crossWind,
+        1.0,
+        windDir.y * bendAngle + crossDir.y * crossWind
+    );
     float4 windQuat = quatFromVectors(float3(0.0, 1.0, 0.0), normalize(bendTarget));
 
+    // --- 面的原始朝向 ---
     float faceRad = blade.dir * 3.14159265 / 180.0;
     float3 faceDir = float3(cos(faceRad), 0.0, sin(faceRad));
     float4 faceQuat = quatFromVectors(float3(0.0, 0.0, 1.0), faceDir);
 
+    // --- 踩踏 ---
     float4 trampleQuat = float4(0.0, 0.0, 0.0, 1.0);
     if (_TrampleActive > 0.5)
     {
@@ -109,8 +154,7 @@ void BendGrass(uint3 id : SV_DispatchThreadID)
         if (dist < _TrampleRadius && dist > 0.001)
         {
             float influence = 1.0 - saturate(dist / _TrampleRadius);
-            influence = influence * influence;
-            influence *= _TrampleStrength;
+            influence = influence * influence * _TrampleStrength;
 
             float3 pushDir = normalize(float3(relative.x, 0.0, relative.z));
             float3 target = normalize(lerp(float3(0.0, 1.0, 0.0), pushDir, influence));
@@ -118,6 +162,7 @@ void BendGrass(uint3 id : SV_DispatchThreadID)
         }
     }
 
+    // --- 合并并应用四元数 ---
     float4 combinedQuat = quatMultiply(trampleQuat, quatMultiply(windQuat, faceQuat));
     float qLen = sqrt(dot(combinedQuat, combinedQuat));
     combinedQuat /= qLen;
