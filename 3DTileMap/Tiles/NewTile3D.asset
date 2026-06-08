@@ -1,0 +1,18 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 0edb77198439bfe4c971ec4ac8305b80, type: 3}
+  m_Name: NewTile3D
+  m_EditorClassIdentifier: 
+  prefab: {fileID: 6570568642857211947, guid: 25bef942bac7e994a9c4e588210d95a4, type: 3}
+  displayName: New Tile
+  defaultRotation: 0
+  icon: {fileID: 0}
