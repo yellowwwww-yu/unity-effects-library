@@ -1,0 +1,1 @@
+在URPSetting的Renderer Data中新建Full Screen Pass Renderer Feature然后将Pass Material设置为该材质
