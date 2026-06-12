@@ -1,1 +1,5 @@
+注意：
+改shader只将是将屏幕颜色像素化，如果想要配和像素描边需要使用RenderTexture降低分辨率实现像素化，不过这个shader的最重要的功能是将RGB颜色转化为LAB然后减少屏幕颜色，再转回RGB。
+
+使用方法：
 在URPSetting的Renderer Data中新建Full Screen Pass Renderer Feature然后将Pass Material设置为该材质

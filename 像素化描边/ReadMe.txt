@@ -1,0 +1,3 @@
+改shader也是全屏后处理，需要在urp renderer data中添加Full Screen Pass Renderer来应用材质
+
+注意：需要配合Render Texture的像素化方案使用
