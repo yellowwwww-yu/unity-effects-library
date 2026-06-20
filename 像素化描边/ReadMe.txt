@@ -1,3 +1,5 @@
-改shader也是全屏后处理，需要在urp renderer data中添加Full Screen Pass Renderer来应用材质
+该hader也是全屏后处理，需要在urp renderer data中添加Full Screen Pass Renderer来应用材质
 
-注意：需要配合Render Texture的像素化方案使用
+如果想要某些对象不描边，那就将该Full Screen Pass Renderer Feature的Injection Point设置为Before Rendering Transparents，然后再在下面新建一个Render Objects然后将不需要描边的对象的Layer勾选，再将Overrides中的Stencil选项勾选
+
+注意：需要配合Render Texture的像素化方案使用，或许非像素化游戏也能使用（理论上是）
