@@ -15,12 +15,12 @@ public class GrassManager : MonoBehaviour
     // 矩形模式
     public Vector2 areaSize = new Vector2(20f, 20f);
 
-    // 多边形模式（自动读取子物体作为顶点）
-    [Tooltip("自动读取子物体作为多边形顶点。需要至少 3 个顶点。")]
+    // 多边形模式：自动从子物体获取顶点
+    [Tooltip("自动从子物体获取多边形顶点。需要至少 3 个顶点。")]
     public bool autoRefreshPolygon = true;
 
-    // ==================== 形态 ====================
-    [Header("=== 形态 ===")]
+    // ==================== 外观 ====================
+    [Header("=== 外观 ===")]
     public float grassHeight = 1.2f;
     public float grassWidth = 0.15f;
     public float randomHeightRange = 0.3f;
@@ -33,8 +33,8 @@ public class GrassManager : MonoBehaviour
     public Color grassTipColor = new Color(0.55f, 0.9f, 0.4f);
     [Range(0f, 1f)] public float colorRandomness = 0.15f;
 
-    // ==================== 风力 ====================
-    [Header("=== 风力 ===")]
+    // ==================== 风 ====================
+    [Header("=== 风 ===")]
     public Vector2 windDirection = new Vector2(1f, 0.3f);
     public float windSpeed = 1.5f;
     public float windStrength = 0.4f;
@@ -58,22 +58,26 @@ public class GrassManager : MonoBehaviour
     public bool castShadows = false;
     public bool receiveShadows = true;
 
-    // ==================== 新增：区域层次感 ====================
-    [Header("=== 区域层次感 ===")]
-    [Range(0f, 2f)] public float regionNoiseScale = 0.08f;    // 越大 → 区域块越小越碎
-    [Range(0f, 1f)] public float regionHeightStrength = 0.6f; // 区域高度差异强度
-    [Range(0f, 1f)] public float regionColorStrength = 0.4f;  // 区域颜色差异强度
+    // ==================== 区域噪声 ====================
+    [Header("=== 区域噪声 ===")]
+    [Range(0f, 2f)] public float regionNoiseScale = 0.08f;
+    [Range(0f, 1f)] public float regionHeightStrength = 0.6f;
+    [Range(0f, 1f)] public float regionColorStrength = 0.4f;
 
     // ==================== 资源 ====================
     [Header("=== 资源 ===")]
     public ComputeShader grassCompute;
     public Material grassMaterial;
 
-    [Header("=== 渲染优化 ===")]
+    [Header("=== 剔除优化 ===")]
     public float maxRenderDistance = 80f;
     public ComputeShader cullComputeShader;
-    [Tooltip("截锥体计算的世界空间偏移。可用于调整裁剪参考点。")]
+    [Tooltip("裁锥体计算时的世界空间偏移。可用于调整摄像机观察点。")]
     public Vector3 cullCenterOffset = Vector3.zero;
+
+    [Header("=== 外观 ===")]
+    public bool useBillboard = false;
+    public Texture2D grassTexture;
 
     // ==================== 私有变量 ====================
     private ComputeBuffer bladesBuffer;
@@ -115,7 +119,7 @@ public class GrassManager : MonoBehaviour
     {
         if (grassCompute == null || grassMaterial == null || cullComputeShader == null)
         {
-            Debug.LogError("[GrassManager] 缺少 ComputeShader、Material 或 裁剪 ComputeShader。");
+            Debug.LogError("[GrassManager] 缺少 ComputeShader、Material 或 Cull ComputeShader。");
             enabled = false;
             return;
         }
@@ -202,7 +206,7 @@ public class GrassManager : MonoBehaviour
         if (mainCamera == null) mainCamera = Camera.main;
         if (mainCamera == null) return;
 
-        // 风力
+        // 风 & 踩踏
         grassCompute.SetFloat("_Time", Time.time);
         grassCompute.SetVector("_WindParams",
             new Vector4(windDirection.x, windDirection.y, windSpeed, windStrength));
@@ -212,7 +216,7 @@ public class GrassManager : MonoBehaviour
         grassCompute.SetInt("_TotalBlades", totalBlades);
         grassCompute.Dispatch(bendKernelID, dispatchCount, 1, 1);
 
-        // 裁剪
+        // 剔除
         UpdateFrustumPlanes();
         visibleIndicesBuffer.SetCounterValue(0);
         cullComputeShader.SetBuffer(cullKernelID, "_InputBlades", bladesBuffer);
@@ -225,6 +229,20 @@ public class GrassManager : MonoBehaviour
         cullComputeShader.Dispatch(cullKernelID, dispatchCount, 1, 1);
 
         ComputeBuffer.CopyCount(visibleIndicesBuffer, indirectArgsBuffer, 1 * sizeof(uint));
+
+        // 传递自定义纹理与广告牌开关
+        grassMaterial.SetFloat("_Billboard", useBillboard ? 1f : 0f);
+        if (grassTexture != null)
+        {
+            grassMaterial.SetTexture("_MainTex", grassTexture);
+            grassMaterial.SetFloat("_Cutoff", 0.5f);      // 有贴图时开启裁剪
+        }
+        else
+        {
+            grassMaterial.SetTexture("_MainTex", Texture2D.whiteTexture);
+            grassMaterial.SetFloat("_Cutoff", 0.0f);      // 无贴图时不裁剪，保持矩形
+        }
+            
 
         grassMaterial.SetBuffer("_BladesBuffer", bladesBuffer);
         grassMaterial.SetBuffer("_VisibleIndices", visibleIndicesBuffer);
@@ -318,7 +336,7 @@ public class GrassManager : MonoBehaviour
         }
     }
 
-    // ==================== 多边形工具 ====================
+    // ==================== 多边形管理 ====================
     public void RefreshPolygonFromChildren()
     {
         polygonLocal = GetChildLocalPositions();
@@ -326,7 +344,7 @@ public class GrassManager : MonoBehaviour
         {
             ComputePolygonBounds();
             polygonArea = ComputePolygonArea(polygonLocal);
-            Debug.Log($"[GrassManager] 多边形已刷新：{polygonLocal.Count} 个顶点，面积={polygonArea:F2}");
+            Debug.Log($"[GrassManager] 多边形刷新：{polygonLocal.Count} 个顶点，面积={polygonArea:F2}");
         }
         else
         {
@@ -360,7 +378,7 @@ public class GrassManager : MonoBehaviour
         cachedMaxGroundY = maxY;
     }
 
-    // ==================== 叶片生成（★ 区域层次感在此添加） ====================
+    // ==================== 叶片生成（含区域噪声） ====================
     GrassBlade[] GenerateBlades(int count)
     {
         GrassBlade[] blades = new GrassBlade[count];
@@ -405,7 +423,7 @@ public class GrassManager : MonoBehaviour
             if (groundY < minY) minY = groundY;
             if (groundY > maxY) maxY = groundY;
 
-            // ★ 区域噪声 (Perlin) → 用于高度和颜色偏移
+            // 区域噪声 (Perlin) 用于高度和颜色偏移
             float regionNoise = Mathf.PerlinNoise(
                 worldPos.x * regionNoiseScale + 0.5f,
                 worldPos.z * regionNoiseScale + 0.5f
@@ -421,7 +439,7 @@ public class GrassManager : MonoBehaviour
                 width = Random.Range(-randomWidthRange, randomWidthRange),
                 dir = Random.Range(0f, 360f),
                 fade = Random.Range(0.75f, 1f),
-                pad0 = regColorShift,                       // ★ 用于 shader 区域颜色偏移
+                pad0 = regColorShift,
                 quaternion = new Vector4(0, 0, 0, 1)
             };
         }
@@ -564,7 +582,7 @@ public class GrassManager : MonoBehaviour
         }
     }
 
-    [Header("=== 编辑辅助线 ===")]
+    [Header("=== 编辑器辅助 ===")]
     public bool showHelperLines = true;
     public enum HelperLineMode { Border, Filled, Grid }
     public HelperLineMode helperMode = HelperLineMode.Filled;
